@@ -1,0 +1,160 @@
+# 存檔卷自動備份(卷層級),與 agent 內建備份互補:
+# - agent BackupScheduler 已啟用(30 分鐘、keep 20、skipWhenEmpty),只在伺服器
+#   運行中且有玩家時備份;無玩家與停機(replicas=0)時略過——而停機期間正是
+#   手動改檔、最容易弄壞存檔的時段。
+# - 本 CronJob 直接唯讀掛載存檔卷,把整個 SaveGames 目錄打包到 agent PVC 的
+#   save-backups/ 目錄(獨立於存檔卷,存檔卷整個損毀時仍可救回)。
+# - local-path PV 帶節點親和性,排程器會把 Job 放到存檔卷所在節點;伺服器
+#   運行中掛載雖可行(同節點 RWO),但為避免與 agent 備份搶同一份寫入中
+#   的存檔,整點排程刻意錯開(XX:17)。
+# - 保留最近 KEEP=24 份,超過自動清除(檔名含 UTC 時間戳,依名稱降序取前 KEEP)。
+# - busybox 1.36 實測:tar 支援 -T FILE;find \( -name backup \) -type d -prune
+#   正確剪掉子樹。伺服器自有的滾動備份在 <GUID>/backup,先 find -prune 產生
+#   檔案清單再交給 tar -T,避免 --exclude 對巢狀路徑行為不可靠的問題。
+# 手動實跑驗證:
+#   kubectl -n palserver-gui delete job save-backup-test --ignore-not-found
+#   kubectl -n palserver-gui create job --from=cronjob/palworld-save-volume-backup save-backup-test
+#   kubectl -n palserver-gui wait --for=condition=complete job/save-backup-test --timeout=10m
+#   kubectl -n palserver-gui logs job/save-backup-test
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: palworld-save-volume-backup
+  namespace: palserver-gui
+  labels:
+    app: palworld-game-server-wine
+spec:
+  # 每小時 17 分執行(錯開 agent 每小時整點前後的備份)
+  schedule: "17 * * * *"
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 1
+      template:
+        metadata:
+          labels:
+            app: palworld-save-volume-backup
+        spec:
+          restartPolicy: Never
+          containers:
+            - name: backup
+              image: busybox:1.36
+              imagePullPolicy: IfNotPresent
+              command:
+                - /bin/sh
+                - -ec
+                - |
+                  SRC=/palworld/Pal/Saved/SaveGames/0
+                  DEST=/agent-data/save-backups
+                  KEEP=24
+                  if [ ! -d "$SRC" ]; then
+                    echo "skip: 尚無世界存檔目錄 $SRC"
+                    exit 0
+                  fi
+                  mkdir -p "$DEST"
+                  STAMP=$(date -u +%Y%m%dT%H%M%SZ)
+                  OUT="$DEST/world-$STAMP.tar.gz"
+                  # 排除伺服器自有的滾動備份目錄(backup/、world_save_bak/)與 .bak 暫存檔
+                  # (與 agent BACKUP_TAR_EXCLUDES 同理念)。
+                  cd "$SRC"
+                  find . \( -name backup -o -name world_save_bak \) -type d -prune -o -type f ! -name '*.bak' -print > /tmp/files.lst
+                  if tar -czf "$OUT" -T /tmp/files.lst ; then
+                    :
+                  else
+                    # else 分支中 $? 為 tar 的真實退出碼(勿用 if ! ... 取反後再取 $?)
+                    rc=$?
+                    # 存檔寫入中導致檔案變動:刪掉半成品,留給下次
+                    rm -f "$OUT"
+                    echo "fail: tar rc=$rc(伺服器運行中寫入變動或 IO 錯誤),本次不保留"
+                    exit 1
+                  fi
+                  # 可還原性核對:封存必須能完整列出且含 Level.sav
+                  tar -tzf "$OUT" >/dev/null || { rm -f "$OUT"; echo "fail: 封存損毀"; exit 1; }
+                  tar -tzf "$OUT" | grep -q '/Level.sav' || { rm -f "$OUT"; echo "fail: 封存缺 Level.sav"; exit 1; }
+                  COUNT=$(tar -tzf "$OUT" | grep -c -v '/$')
+                  echo "ok: $OUT ($(du -h "$OUT" | cut -f1), $COUNT 檔)"
+                  # 保留最近 KEEP 份:檔名是 UTC 時間戳,降序取前 KEEP,其餘刪除
+                  ls -1 "$DEST"/world-*.tar.gz 2>/dev/null | sort -r | awk -v keep="$KEEP" 'NR>keep{print}' | \
+                    while IFS= read -r old; do rm -f "$old"; echo "pruned: $old"; done
+              volumeMounts:
+                - name: save-data
+                  mountPath: /palworld
+                  readOnly: true  # 備份只讀存檔卷,絕不寫入
+                - name: agent-data
+                  mountPath: /agent-data
+          volumes:
+            # volumeClaimTemplates 產生的 PVC:<template-name>-<statefulset-name>-<ordinal>
+            - name: save-data
+              persistentVolumeClaim:
+                claimName: palworld-data-palworld-game-server-wine-0
+            - name: agent-data
+              persistentVolumeClaim:
+                claimName: palserver-agent-data
+---
+# 還原核對 Job(手動觸發,不排程):apply 即跑一次,把最新備份解開,
+# 逐檔比對 Level.sav / LevelMeta.sav / Players/*.sav 的 md5 與存檔卷現況,
+# 證明備份檔確實可還原。伺服器運行中比對,diff 屬預期(存檔持續寫入);
+# 停止狀態下應完全一致。
+#   kubectl -n palserver-gui delete job palworld-save-restore-check --ignore-not-found
+#   kubectl apply -f save-backup-cronjob.yaml
+#   kubectl -n palserver-gui wait --for=condition=complete job/palworld-save-restore-check --timeout=10m
+#   kubectl -n palserver-gui logs job/palworld-save-restore-check
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: palworld-save-restore-check
+  namespace: palserver-gui
+  labels:
+    app: palworld-game-server-wine
+spec:
+  backoffLimit: 0
+  template:
+    metadata:
+      labels:
+        app: palworld-save-restore-check
+    spec:
+      restartPolicy: Never
+      containers:
+        - name: restore-check
+          image: busybox:1.36
+          imagePullPolicy: IfNotPresent
+          command:
+            - /bin/sh
+            - -ec
+            - |
+              SRC=/palworld/Pal/Saved/SaveGames/0
+              DEST=/agent-data/save-backups
+              LATEST=$(ls -1 "$DEST"/world-*.tar.gz 2>/dev/null | sort | tail -n 1)
+              if [ -z "$LATEST" ]; then echo "fail: 沒有任何備份檔"; exit 1; fi
+              echo "check: $LATEST"
+              rm -rf /tmp/check && mkdir -p /tmp/check
+              tar -xzf "$LATEST" -C /tmp/check || { echo "fail: 解開封存失敗"; exit 1; }
+              # 以備份內容為基準,比對存檔卷上同路徑檔案的 md5
+              find /tmp/check -type f | sed 's|^/tmp/check/||' | while IFS= read -r rel; do
+                if [ ! -f "$SRC/$rel" ]; then
+                  echo "warn: 存檔卷已無此檔(備份較新): $rel"
+                  continue
+                fi
+                if [ "$(md5sum "/tmp/check/$rel" | cut -d" " -f1)" = "$(md5sum "$SRC/$rel" | cut -d" " -f1)" ]; then
+                  echo "match: $rel"
+                else
+                  echo "diff:  $rel(伺服器運行中變動屬預期;停止狀態下應完全一致)"
+                fi
+              done
+              echo "done: 還原解包完成,請比對上方 match/diff 清單"
+          volumeMounts:
+            - name: save-data
+              mountPath: /palworld
+              readOnly: true  # 核對用,絕不寫存檔卷
+            - name: agent-data
+              mountPath: /agent-data
+      volumes:
+        - name: save-data
+          persistentVolumeClaim:
+            claimName: palworld-data-palworld-game-server-wine-0
+        - name: agent-data
+          persistentVolumeClaim:
+            claimName: palserver-agent-data
