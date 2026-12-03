@@ -74,11 +74,22 @@ spec:
                   # 可還原性核對:封存必須能完整列出且含 Level.sav
                   tar -tzf "$OUT" >/dev/null || { rm -f "$OUT"; echo "fail: 封存損毀"; exit 1; }
                   tar -tzf "$OUT" | grep -q '/Level.sav' || { rm -f "$OUT"; echo "fail: 封存缺 Level.sav"; exit 1; }
+                  (cd "$DEST" && sha256sum "world-$STAMP.tar.gz" > "world-$STAMP.tar.gz.sha256")
                   COUNT=$(tar -tzf "$OUT" | grep -c -v '/$')
                   echo "ok: $OUT ($(du -h "$OUT" | cut -f1), $COUNT 檔)"
+                  # 若掛載節點異地推送區(/host-backup),同步原子複本與 .sha256 並保留最近 7 份
+                  if [ -d /host-backup ]; then
+                    HOST_KEEP=7
+                    cp "$OUT" "/host-backup/.world-$STAMP.tar.gz.tmp"
+                    mv "/host-backup/.world-$STAMP.tar.gz.tmp" "/host-backup/world-$STAMP.tar.gz"
+                    cp "${OUT}.sha256" "/host-backup/world-$STAMP.tar.gz.sha256"
+                    chown 1000:1000 "/host-backup/world-$STAMP.tar.gz" "/host-backup/world-$STAMP.tar.gz.sha256" 2>/dev/null || true
+                    ls -1 /host-backup/world-*.tar.gz 2>/dev/null | sort -r | awk -v keep="$HOST_KEEP" 'NR>keep{print}' | \
+                      while IFS= read -r old; do rm -f "$old" "${old}.sha256"; echo "pruned host: $old"; done
+                  fi
                   # 保留最近 KEEP 份:檔名是 UTC 時間戳,降序取前 KEEP,其餘刪除
                   ls -1 "$DEST"/world-*.tar.gz 2>/dev/null | sort -r | awk -v keep="$KEEP" 'NR>keep{print}' | \
-                    while IFS= read -r old; do rm -f "$old"; echo "pruned: $old"; done
+                    while IFS= read -r old; do rm -f "$old" "${old}.sha256"; echo "pruned: $old"; done
               volumeMounts:
                 - name: save-data
                   mountPath: /palworld
